@@ -303,7 +303,7 @@ pub fn run_tier2_os_harness() -> Tier2Report {
     let (builtin_ok, _ipc_cycles) = {
         let mut k = backend.kernel.borrow_mut();
         let mut h = backend.hal.borrow_mut();
-        k.run_builtin_oracles(&mut *h)
+        k.run_mock_oracles(&mut *h)
     };
     oracles.push(OracleResult {
         oracle: LockedOracle::KernelReadTrap,
