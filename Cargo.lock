@@ -57,9 +57,6 @@ version = "0.1.0"
 [[package]]
 name = "g-0s-bus"
 version = "0.1.0"
-dependencies = [
- "g-0s-abi",
-]
 
 [[package]]
 name = "g-0s-init"
@@ -107,7 +104,6 @@ name = "svc-usb-core"
 version = "0.1.0"
 dependencies = [
  "g-0s-abi",
- "g-0s-bus",
 ]
 
 [[package]]
