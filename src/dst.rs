@@ -1,6 +1,8 @@
+use crate::iommu::{DomainId, IommuFaultReason, IommuPerm, MockIommu, PcieBdf};
 use crate::mocks::{
     MockDmaPool, MockGop, MockHal, MockNvmeMmio, MockSerialMmio, MockVirtioBlkMmio, MockXhciMmio,
 };
+use crate::vm_host::{DmaBufferSpec, MockVmCompartment, VmDeviceKind, VmState};
 use drv_gop::GopDriver;
 use drv_hid::HidDriver;
 use drv_nvme::NvmeDriver;
@@ -39,7 +41,7 @@ pub struct DstSummary {
     pub error: Option<String>,
 }
 
-/// Tier 1 Deterministic Simulation Testing: >=10,000 seeded runs over kernel + drivers + ABI.
+/// Tier 1 Deterministic Simulation Testing: >=10,000 seeded runs over kernel + drivers + ABI + V2 IOMMU/VmCap.
 pub fn run_tier1_dst(seeds: u64) -> DstSummary {
     let start = Instant::now();
 
@@ -61,9 +63,26 @@ pub fn run_tier1_dst(seeds: u64) -> DstSummary {
         };
     }
 
-    // Run `seeds` randomized deterministic kernel/CDT/IPC/ring/OOM sequences.
+    // Run `seeds` randomized deterministic kernel/CDT/IPC/ring/OOM + V2 IOMMU/VmCap sequences.
     let mut kernel = Box::new(Kernel::new());
     let mut hal = MockHal::new();
+    let mut iommu = MockIommu::new();
+    let mut gpu = MockVmCompartment::new(
+        "vm-gpu",
+        VmDeviceKind::Gpu,
+        1,
+        CapId(100),
+        DomainId(1),
+        PcieBdf::new(0, 1, 0),
+    );
+    let mut wifi = MockVmCompartment::new(
+        "vm-wifi",
+        VmDeviceKind::Wifi,
+        2,
+        CapId(200),
+        DomainId(2),
+        PcieBdf::new(0, 2, 0),
+    );
     let regions = [MemRegion {
         base: 0x4100_0000,
         len: 4 * 1024 * 1024,
@@ -79,6 +98,14 @@ pub fn run_tier1_dst(seeds: u64) -> DstSummary {
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 passed: false,
                 error: Some(format!("seed {seed}: {e}")),
+            };
+        }
+        if let Err(e) = run_v2_iommu_vm_seed(&mut iommu, &mut gpu, &mut wifi, &mut rng, seed) {
+            return DstSummary {
+                seeds_run: seed,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                passed: false,
+                error: Some(format!("seed {seed} (v2 iommu/vm): {e}")),
             };
         }
     }
@@ -315,7 +342,9 @@ fn run_single_seed(
     let depth = ((rng.next() % 5) + 1) as u32;
     let mut chain = Vec::with_capacity(depth as usize);
     let mut parent = root;
-    let mut cur_rights = CapRights::READ.union(CapRights::WRITE).union(CapRights::DMA);
+    let mut cur_rights = CapRights::READ
+        .union(CapRights::WRITE)
+        .union(CapRights::DMA);
     for d in 0..depth {
         let dst = 20 + d;
         let rights = if (rng.next() & 1) == 0 {
@@ -399,4 +428,341 @@ fn run_single_seed(
         return Err("W^X allowed in DST".into());
     }
     Ok(())
+}
+
+/// V2 Tier 1 DST fault-injection oracle covering:
+/// 1. Rogue DMA (out-of-bounds IOVA, read-only write, cross-domain IOVA/PA attack, unmapped kernel PA)
+/// 2. Stale IOVA after `MemoryCap` revocation + IOTLB flush
+/// 3. Mid-DMA compartment crash/hang -> IOMMU domain teardown + IOTLB flush -> clean restart
+///    while proving sibling compartments and host kernel RAM experience zero corruption.
+fn run_v2_iommu_vm_seed(
+    iommu: &mut MockIommu,
+    gpu: &mut MockVmCompartment,
+    wifi: &mut MockVmCompartment,
+    rng: &mut SplitMix64,
+    seed: u64,
+) -> Result<(), String> {
+    iommu.reset();
+    gpu.reset_for_seed(DomainId(1));
+    wifi.reset_for_seed(DomainId(2));
+
+    let pa_kernel = 0x9000_0000;
+    let pa_gpu_rw = 0x8000_0000;
+    let pa_gpu_ro = 0x8000_1000;
+    let pa_wifi_rw = 0x8001_0000;
+
+    let sentinel_k = ((seed ^ 0x5A) as u8).wrapping_add(1);
+    let sentinel_ro = ((seed ^ 0xA5) as u8).wrapping_add(3);
+    iommu
+        .ram
+        .alloc_page(pa_kernel, sentinel_k)
+        .map_err(|_| "alloc kernel sentinel failed")?;
+    iommu
+        .ram
+        .alloc_page(pa_gpu_rw, 0x11)
+        .map_err(|_| "alloc gpu rw failed")?;
+    iommu
+        .ram
+        .alloc_page(pa_gpu_ro, sentinel_ro)
+        .map_err(|_| "alloc gpu ro failed")?;
+    iommu
+        .ram
+        .alloc_page(pa_wifi_rw, 0x33)
+        .map_err(|_| "alloc wifi rw failed")?;
+
+    let aperture_base = 0x1000_0000u64;
+    let aperture_limit = 0x4000_0000u64;
+    let gpu_iova_rw = 0x1000_0000 + ((rng.next() & 0x3F) << 12);
+    let gpu_iova_ro = 0x1800_0000 + ((rng.next() & 0x3F) << 12);
+    let wifi_iova_rw = 0x2000_0000 + ((rng.next() & 0x3F) << 12);
+
+    let gpu_rw_cap = CapId(1000 + ((seed as u32) & 0xFF));
+    let gpu_ro_cap = CapId(2000 + ((seed as u32) & 0xFF));
+    let wifi_rw_cap = CapId(3000 + ((seed as u32) & 0xFF));
+
+    let gpu_rw_spec = DmaBufferSpec {
+        iova: gpu_iova_rw,
+        pa: pa_gpu_rw,
+        len: 4096,
+        perm: IommuPerm::RW,
+        mem_cap: gpu_rw_cap,
+    };
+    let gpu_ro_spec = DmaBufferSpec {
+        iova: gpu_iova_ro,
+        pa: pa_gpu_ro,
+        len: 4096,
+        perm: IommuPerm::READ,
+        mem_cap: gpu_ro_cap,
+    };
+    let wifi_rw_spec = DmaBufferSpec {
+        iova: wifi_iova_rw,
+        pa: pa_wifi_rw,
+        len: 4096,
+        perm: IommuPerm::RW,
+        mem_cap: wifi_rw_cap,
+    };
+
+    gpu.boot(
+        iommu,
+        aperture_base,
+        aperture_limit,
+        &[gpu_rw_spec, gpu_ro_spec],
+    )
+    .map_err(|_| "gpu boot failed")?;
+    wifi.boot(iommu, aperture_base, aperture_limit, &[wifi_rw_spec])
+        .map_err(|_| "wifi boot failed")?;
+
+    let csum_kernel = iommu
+        .ram
+        .checksum_page(pa_kernel)
+        .ok_or("missing kernel page")?;
+    let csum_gpu_ro = iommu
+        .ram
+        .checksum_page(pa_gpu_ro)
+        .ok_or("missing gpu ro page")?;
+
+    // 1. Authorized SPSC RingHeader + DMA writes on both compartments
+    let mut cmd_gpu = [0u8; 16];
+    cmd_gpu[0..8].copy_from_slice(&seed.to_le_bytes());
+    cmd_gpu[8..16].copy_from_slice(b"GPU-CMD!");
+    gpu.submit_host_cmd(&cmd_gpu)
+        .map_err(|_| "gpu submit_host_cmd failed")?;
+    if !gpu
+        .process_one_cmd(iommu, gpu_iova_rw)
+        .map_err(|_| "gpu process_one_cmd faulted")?
+    {
+        return Err("gpu did not process cmd".into());
+    }
+
+    let mut cmd_wifi = [0u8; 16];
+    cmd_wifi[0..8].copy_from_slice(&(seed ^ 0x55AA).to_le_bytes());
+    cmd_wifi[8..16].copy_from_slice(b"WIFI-OK!");
+    wifi.submit_host_cmd(&cmd_wifi)
+        .map_err(|_| "wifi submit_host_cmd failed")?;
+    if !wifi
+        .process_one_cmd(iommu, wifi_iova_rw)
+        .map_err(|_| "wifi process_one_cmd faulted")?
+    {
+        return Err("wifi did not process cmd".into());
+    }
+    let csum_wifi_after_cmd = iommu
+        .ram
+        .checksum_page(pa_wifi_rw)
+        .ok_or("missing wifi page")?;
+
+    // 2. Rogue DMA attacks: OOB, RO write, cross-domain IOVA & PA, unmapped kernel PA
+    let rogue_payload = [0xDE, 0xAD, 0xBE, 0xEF, 0xFA, 0xCE, 0xBA, 0xAD];
+    let oob_iova = aperture_limit + ((rng.next() & 0x1F) << 12);
+    match gpu.attempt_dma_write(iommu, oob_iova, &rogue_payload) {
+        Err(rec) if rec.reason == IommuFaultReason::OutOfBoundsIova => {}
+        other => return Err(format!("OOB DMA not blocked cleanly: {other:?}")),
+    }
+
+    match gpu.attempt_dma_write(iommu, gpu_iova_ro, &rogue_payload) {
+        Err(rec) if rec.reason == IommuFaultReason::PermissionDenied => {}
+        other => return Err(format!("RO DMA write not blocked cleanly: {other:?}")),
+    }
+
+    let xd_target = if (rng.next() & 1) == 0 {
+        wifi_iova_rw
+    } else {
+        pa_wifi_rw
+    };
+    match gpu.attempt_dma_write(iommu, xd_target, &rogue_payload) {
+        Err(rec) if rec.reason == IommuFaultReason::CrossDomainViolation => {}
+        other => return Err(format!("cross-domain DMA not blocked cleanly: {other:?}")),
+    }
+
+    if gpu
+        .attempt_dma_write(iommu, pa_kernel, &rogue_payload)
+        .is_ok()
+    {
+        return Err("kernel physical RAM DMA write was not blocked".into());
+    }
+
+    // 3. Stale IOVA after MemoryCap revocation + IOTLB flush
+    let csum_gpu_pre_revoke = iommu
+        .ram
+        .checksum_page(pa_gpu_rw)
+        .ok_or("missing gpu rw page")?;
+    let flushes_pre_revoke = iommu.iotlb_flushes();
+    if iommu.revoke_memory_cap(gpu_rw_cap) != 1 {
+        return Err("revoke_memory_cap did not revoke GPU mapping".into());
+    }
+    if iommu.iotlb_flushes() <= flushes_pre_revoke {
+        return Err("revoke_memory_cap failed to flush IOTLB".into());
+    }
+    match gpu.attempt_dma_write(iommu, gpu_iova_rw, &rogue_payload) {
+        Err(rec) if rec.reason == IommuFaultReason::RevokedCap => {}
+        other => return Err(format!("stale IOVA after revoke not blocked: {other:?}")),
+    }
+    if iommu.ram.checksum_page(pa_gpu_rw) != Some(csum_gpu_pre_revoke) {
+        return Err("revoked GPU page was corrupted".into());
+    }
+
+    // Re-attach fresh GPU RW cap so either GPU or Wi-Fi can undergo mid-DMA crash/hang teardown.
+    let gpu_rw_fresh = DmaBufferSpec {
+        mem_cap: CapId(4000 + ((seed as u32) & 0xFF)),
+        ..gpu_rw_spec
+    };
+    gpu.attach_buffer(iommu, gpu_rw_fresh)
+        .map_err(|_| "gpu re-attach buffer failed")?;
+
+    // 4. Mid-DMA compartment crash or hang -> IOMMU domain teardown + IOTLB flush -> clean restart
+    let gpu_is_victim = (rng.next() & 1) == 0;
+    let inject_hang = (rng.next() & 1) == 0;
+    let first_chunk = 16 + ((rng.next() as usize) & 0x3F);
+    let total_len = first_chunk + 64;
+    let pattern = ((rng.next() & 0x7F) as u8) | 0x80;
+
+    let (victim, survivor, victim_spec, victim_pa, survivor_iova, survivor_pa, fresh_dom) =
+        if gpu_is_victim {
+            (
+                gpu,
+                wifi,
+                gpu_rw_fresh,
+                pa_gpu_rw,
+                wifi_iova_rw,
+                pa_wifi_rw,
+                DomainId(10),
+            )
+        } else {
+            (
+                wifi,
+                gpu,
+                wifi_rw_spec,
+                pa_wifi_rw,
+                gpu_iova_rw,
+                pa_gpu_rw,
+                DomainId(20),
+            )
+        };
+
+    let survivor_csum_before = iommu
+        .ram
+        .checksum_page(survivor_pa)
+        .ok_or("missing survivor page")?;
+    let survivor_dom_id = survivor.vm_cap.domain_id;
+
+    victim
+        .begin_dma_transfer(iommu, victim_spec.iova, total_len, first_chunk, pattern)
+        .map_err(|_| "begin_dma_transfer failed")?;
+    let tail_csum_before = iommu
+        .ram
+        .checksum_slice(victim_pa, first_chunk, 64)
+        .ok_or("missing victim tail slice")?;
+
+    if inject_hang {
+        victim.inject_hang();
+        if victim.state != VmState::Hung {
+            return Err("victim failed to enter Hung state".into());
+        }
+    } else {
+        victim.inject_crash();
+        if victim.state != VmState::Crashed {
+            return Err("victim failed to enter Crashed state".into());
+        }
+    }
+
+    let flushes_pre_td = iommu.iotlb_flushes();
+    victim
+        .teardown_iommu(iommu)
+        .map_err(|_| "victim teardown_iommu failed")?;
+    if iommu.iotlb_flushes() <= flushes_pre_td {
+        return Err("teardown_iommu did not flush IOTLB".into());
+    }
+
+    // Stale in-flight DMA tail MUST fault deterministically with DomainTornDown and zero corruption
+    match victim.continue_in_flight_dma(iommu) {
+        Err(rec) if rec.reason == IommuFaultReason::DomainTornDown => {}
+        other => {
+            return Err(format!(
+                "mid-DMA continuation after teardown succeeded: {other:?}"
+            ))
+        }
+    }
+    if iommu.ram.checksum_slice(victim_pa, first_chunk, 64) != Some(tail_csum_before) {
+        return Err("mid-DMA tail was corrupted after domain teardown".into());
+    }
+
+    // Verify sibling compartment remained 100% untouched and operational during victim teardown
+    if !iommu.domain_active(survivor_dom_id) || survivor.state != VmState::Running {
+        return Err("sibling compartment was disrupted by victim teardown".into());
+    }
+    if iommu.ram.checksum_page(survivor_pa) != Some(survivor_csum_before) {
+        return Err("sibling compartment RAM was modified during victim teardown".into());
+    }
+    if !gpu_is_victim {
+        // Wi-Fi was victim; GPU is survivor -> verify GPU still untouched
+    } else if iommu.ram.checksum_page(pa_wifi_rw) != Some(csum_wifi_after_cmd) {
+        return Err("Wi-Fi RAM changed unexpectedly".into());
+    }
+    survivor
+        .submit_host_cmd(b"SIBLING-ALIVE-OK")
+        .map_err(|_| "sibling SPSC submit failed")?;
+    if !survivor
+        .process_one_cmd(iommu, survivor_iova)
+        .map_err(|_| "sibling DMA failed during victim outage")?
+    {
+        return Err("sibling did not process cmd during victim outage".into());
+    }
+    let survivor_csum_after_live = iommu
+        .ram
+        .checksum_page(survivor_pa)
+        .ok_or("missing survivor page after live cmd")?;
+
+    // Clean compartment restart on fresh IOMMU domain
+    let restarted_spec = DmaBufferSpec {
+        mem_cap: CapId(5000 + ((seed as u32) & 0xFF)),
+        ..victim_spec
+    };
+    victim
+        .restart(
+            iommu,
+            fresh_dom,
+            aperture_base,
+            aperture_limit,
+            &[restarted_spec],
+        )
+        .map_err(|_| "victim clean restart failed")?;
+    if victim.state != VmState::Running || victim.generation != 2 {
+        return Err("victim state/generation mismatch after restart".into());
+    }
+    victim
+        .submit_host_cmd(b"RESTARTED-CLEAN!")
+        .map_err(|_| "victim SPSC submit after restart failed")?;
+    if !victim
+        .process_one_cmd(iommu, restarted_spec.iova)
+        .map_err(|_| "victim DMA after restart failed")?
+    {
+        return Err("victim did not process cmd after restart".into());
+    }
+    let mut evt = [0u8; 32];
+    if victim.pop_event(&mut evt) != Some(32) || &evt[8..16] != b"RESTARTE" {
+        return Err("victim SPSC completion mismatch after restart".into());
+    }
+
+    // Final host RAM integrity verification (zero corruption across kernel, RO, and sibling pages)
+    if iommu.ram.checksum_page(pa_kernel) != Some(csum_kernel) {
+        return Err("kernel sentinel RAM was corrupted".into());
+    }
+    if iommu.ram.checksum_page(pa_gpu_ro) != Some(csum_gpu_ro) {
+        return Err("GPU read-only page was corrupted".into());
+    }
+    if iommu.ram.checksum_page(survivor_pa) != Some(survivor_csum_after_live) {
+        return Err("sibling RAM was corrupted during victim restart".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier1_dst_1000_seeds_passes_with_v2_iommu_and_vm_oracles() {
+        let summary = run_tier1_dst(1_000);
+        assert!(summary.passed, "DST failed: {:?}", summary.error);
+        assert_eq!(summary.seeds_run, 1_000);
+    }
 }
