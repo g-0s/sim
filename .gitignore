@@ -1,0 +1,5 @@
+/target/
+*.img
+*.efi
+*.log
+.DS_Store

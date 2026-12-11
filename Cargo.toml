@@ -1,0 +1,29 @@
+[package]
+name = "g-0s-sim"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Tier 1 DST, mock hardware, and Tier 2 in-process OS harness for g-0s"
+
+[lib]
+name = "g_0s_sim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "g-0s-sim"
+path = "src/main.rs"
+
+[dependencies]
+g-0s-abi = { path = "../abi" }
+g-0s-kernel = { path = "../kernel" }
+g-0s-oracles = { path = "../oracles" }
+g-0s-bus = { path = "../base/crates/g-0s-bus" }
+g-0s-init = { path = "../base/crates/g-0s-init" }
+drv-serial = { path = "../base/crates/drv-serial" }
+drv-gop = { path = "../base/crates/drv-gop" }
+drv-virtio-blk = { path = "../base/crates/drv-virtio-blk" }
+drv-nvme = { path = "../base/crates/drv-nvme" }
+drv-xhci = { path = "../base/crates/drv-xhci" }
+svc-usb-core = { path = "../base/crates/svc-usb-core" }
+drv-hid = { path = "../base/crates/drv-hid" }
+ui-sbm = { path = "../base/crates/ui-sbm" }
