@@ -2,6 +2,7 @@ use crate::iommu::{DomainId, IommuFaultReason, IommuPerm, MockIommu, PcieBdf};
 use crate::mocks::{
     MockDmaPool, MockGop, MockHal, MockNvmeMmio, MockSerialMmio, MockVirtioBlkMmio, MockXhciMmio,
 };
+use crate::v2_compat_dst::{run_v2_compat_seed_on, V2CompatCompartments};
 use crate::vm_host::{DmaBufferSpec, MockVmCompartment, VmDeviceKind, VmState};
 use drv_gop::GopDriver;
 use drv_hid::HidDriver;
@@ -67,6 +68,7 @@ pub fn run_tier1_dst(seeds: u64) -> DstSummary {
     let mut kernel = Box::new(Kernel::new());
     let mut hal = MockHal::new();
     let mut iommu = MockIommu::new();
+    let mut compat_comp = V2CompatCompartments::new();
     let mut gpu = MockVmCompartment::new(
         "vm-gpu",
         VmDeviceKind::Gpu,
@@ -106,6 +108,16 @@ pub fn run_tier1_dst(seeds: u64) -> DstSummary {
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 passed: false,
                 error: Some(format!("seed {seed} (v2 iommu/vm): {e}")),
+            };
+        }
+        if let Err(e) =
+            run_v2_compat_seed_on(&mut kernel, &mut hal, &mut iommu, &mut compat_comp, &regions, seed)
+        {
+            return DstSummary {
+                seeds_run: seed,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                passed: false,
+                error: Some(format!("seed {seed} (v2 compat): {e}")),
             };
         }
     }
