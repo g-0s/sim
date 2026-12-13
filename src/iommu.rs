@@ -317,6 +317,7 @@ fn fast_hash_64(bytes: &[u8]) -> u64 {
 /// read/write permission checks, `MemoryCap` revocation, IOTLB flushes, and fault logging.
 pub struct MockIommu {
     domains: Vec<IommuDomain>,
+    free_mappings: Vec<Vec<IovaMapping>>,
     faults: Vec<IommuFaultRecord>,
     next_fault_seq: u64,
     iotlb_flushes: u64,
@@ -330,6 +331,7 @@ impl MockIommu {
     pub fn new() -> Self {
         Self {
             domains: Vec::with_capacity(8),
+            free_mappings: Vec::with_capacity(8),
             faults: Vec::with_capacity(16),
             next_fault_seq: 1,
             iotlb_flushes: 0,
@@ -342,7 +344,10 @@ impl MockIommu {
 
     /// Resets IOMMU tables, fault log, and host RAM while keeping heap allocations warm.
     pub fn reset(&mut self) {
-        self.domains.clear();
+        for mut dom in self.domains.drain(..) {
+            dom.mappings.clear();
+            self.free_mappings.push(dom.mappings);
+        }
         self.faults.clear();
         self.next_fault_seq = 1;
         self.iotlb_flushes = 0;
@@ -405,15 +410,28 @@ impl MockIommu {
             return Err(SysError::InvalidArg);
         }
         // Remove stale torn-down entry for the same domain id or stream id on clean rebind.
-        self.domains
-            .retain(|d| d.active || (d.id != id && d.stream_id != stream_id));
+        let mut i = 0;
+        while i < self.domains.len() {
+            let d = &self.domains[i];
+            if !d.active && (d.id == id || d.stream_id == stream_id) {
+                let mut old = self.domains.swap_remove(i);
+                old.mappings.clear();
+                self.free_mappings.push(old.mappings);
+            } else {
+                i += 1;
+            }
+        }
+        let mappings = self
+            .free_mappings
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(4));
         self.domains.push(IommuDomain {
             id,
             stream_id,
             aperture_base,
             aperture_limit,
             active: true,
-            mappings: Vec::with_capacity(4),
+            mappings,
         });
         self.flush_iotlb();
         Ok(())

@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "compat-linux"
+version = "0.1.0"
+dependencies = [
+ "g-0s-abi",
+]
+
+[[package]]
 name = "drv-gop"
 version = "0.1.0"
 dependencies = [
@@ -65,6 +72,7 @@ dependencies = [
 name = "g-0s-init"
 version = "0.1.0"
 dependencies = [
+ "compat-linux",
  "g-0s-abi",
  "g-0s-bus",
 ]

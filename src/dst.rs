@@ -3,6 +3,7 @@ use crate::mocks::{
     MockDmaPool, MockGop, MockHal, MockNvmeMmio, MockSerialMmio, MockVirtioBlkMmio, MockXhciMmio,
 };
 use crate::v2_compat_dst::{run_v2_compat_seed_on, V2CompatCompartments};
+use crate::v2_driverkit_dst::{run_v2_driverkit_seed_on, MockDriverKitHost};
 use crate::vm_host::{DmaBufferSpec, MockVmCompartment, VmDeviceKind, VmState};
 use drv_gop::GopDriver;
 use drv_hid::HidDriver;
@@ -69,6 +70,7 @@ pub fn run_tier1_dst(seeds: u64) -> DstSummary {
     let mut hal = MockHal::new();
     let mut iommu = MockIommu::new();
     let mut compat_comp = V2CompatCompartments::new();
+    let mut driverkit_host = MockDriverKitHost::new();
     let mut gpu = MockVmCompartment::new(
         "vm-gpu",
         VmDeviceKind::Gpu,
@@ -87,7 +89,7 @@ pub fn run_tier1_dst(seeds: u64) -> DstSummary {
     );
     let regions = [MemRegion {
         base: 0x4100_0000,
-        len: 4 * 1024 * 1024,
+        len: 512 * 1024,
         kind: MemKind::Usable as u32,
         _pad: 0,
     }];
@@ -118,6 +120,21 @@ pub fn run_tier1_dst(seeds: u64) -> DstSummary {
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 passed: false,
                 error: Some(format!("seed {seed} (v2 compat): {e}")),
+            };
+        }
+        if let Err(e) = run_v2_driverkit_seed_on(
+            &mut kernel,
+            &mut hal,
+            &mut iommu,
+            &mut driverkit_host,
+            &regions,
+            seed,
+        ) {
+            return DstSummary {
+                seeds_run: seed,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                passed: false,
+                error: Some(format!("seed {seed} (v2 driverkit): {e}")),
             };
         }
     }
@@ -351,14 +368,14 @@ fn run_single_seed(
                 .union(CapRights::DMA),
         )
         .map_err(|_| "root grant failed")?;
-    let depth = ((rng.next() % 5) + 1) as u32;
-    let mut chain = Vec::with_capacity(depth as usize);
+    let depth = ((rng.next() % 5) + 1) as usize;
+    let mut chain = [CAP_NONE; 5];
     let mut parent = root;
     let mut cur_rights = CapRights::READ
         .union(CapRights::WRITE)
         .union(CapRights::DMA);
-    for d in 0..depth {
-        let dst = 20 + d;
+    for (d, slot) in chain.iter_mut().enumerate().take(depth) {
+        let dst = 20 + (d as u32);
         let rights = if (rng.next() & 1) == 0 {
             cur_rights.intersect(CapRights::READ)
         } else {
@@ -367,13 +384,13 @@ fn run_single_seed(
         let child = kernel
             .sys_cap_derive(0, parent, dst, rights)
             .map_err(|_| "derive failed")?;
-        chain.push(child);
+        *slot = child;
         parent = child;
         cur_rights = rights;
     }
 
     // Attempt illegal rights escalation (must fail)
-    let escalated = kernel.sys_cap_derive(0, *chain.last().unwrap(), 90, CapRights::EXEC);
+    let escalated = kernel.sys_cap_derive(0, chain[depth - 1], 90, CapRights::EXEC);
     if escalated != Err(SysError::InvalidRights) {
         return Err("rights escalation succeeded".into());
     }
@@ -382,10 +399,10 @@ fn run_single_seed(
     let revoked = kernel
         .sys_cap_revoke(0, root)
         .map_err(|_| "revoke failed")?;
-    if revoked != (depth as usize) + 1 {
+    if revoked != depth + 1 {
         return Err("CDT revoke count mismatch".into());
     }
-    for cap in chain {
+    for &cap in &chain[..depth] {
         if kernel.spaces[0].caps.lookup(cap) != Err(SysError::InvalidCap) {
             return Err("revoked descendant remained valid".into());
         }
