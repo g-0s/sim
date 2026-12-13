@@ -4,6 +4,7 @@ use crate::mocks::{
 };
 use crate::v2_compat_dst::{run_v2_compat_seed_on, V2CompatCompartments};
 use crate::v2_driverkit_dst::{run_v2_driverkit_seed_on, MockDriverKitHost};
+use crate::v2_tls_vm_dst::{run_v2_tls_vm_seed_on, Stage2Table};
 use crate::vm_host::{DmaBufferSpec, MockVmCompartment, VmDeviceKind, VmState};
 use drv_gop::GopDriver;
 use drv_hid::HidDriver;
@@ -71,6 +72,7 @@ pub fn run_tier1_dst(seeds: u64) -> DstSummary {
     let mut iommu = MockIommu::new();
     let mut compat_comp = V2CompatCompartments::new();
     let mut driverkit_host = MockDriverKitHost::new();
+    let mut stage2 = Stage2Table::new();
     let mut gpu = MockVmCompartment::new(
         "vm-gpu",
         VmDeviceKind::Gpu,
@@ -135,6 +137,14 @@ pub fn run_tier1_dst(seeds: u64) -> DstSummary {
                 elapsed_ms: start.elapsed().as_millis() as u64,
                 passed: false,
                 error: Some(format!("seed {seed} (v2 driverkit): {e}")),
+            };
+        }
+        if let Err(e) = run_v2_tls_vm_seed_on(&mut kernel, &mut stage2, &regions, seed) {
+            return DstSummary {
+                seeds_run: seed,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                passed: false,
+                error: Some(format!("seed {seed} (v2 tls/vm): {e}")),
             };
         }
     }
